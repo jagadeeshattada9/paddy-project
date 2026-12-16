@@ -30,7 +30,7 @@ CLASSIFIER_FILENAME = "classifier_best.keras"
 SEGMENTATION_FILENAME = "segmentation_best.pth"
 CLASS_NAMES_FILENAME = "class_names.json"
 
-# Must match your classifier training preprocessing.
+# These settings MUST match the training notebooks.
 CLASSIFIER_PREPROCESSING = "rescale_0_1"
 
 CLASSIFIER_DEFAULT_SIZE = 224
@@ -43,14 +43,13 @@ DEVICE = torch.device(
 
 
 # =========================================================
-# 2. DOWNLOAD MODEL FILES
+# 2. DOWNLOAD MODELS FROM HUGGING FACE
 # =========================================================
 
 @st.cache_resource(show_spinner="Downloading trained models...")
 def download_models():
 
     try:
-
         classifier_path = hf_hub_download(
             repo_id=REPO_ID,
             filename=CLASSIFIER_FILENAME,
@@ -76,10 +75,14 @@ def download_models():
         )
 
     except Exception as error:
-
         raise RuntimeError(
-            "Unable to download model files from Hugging Face. "
-            "Check repository visibility, filenames and permissions."
+            "Could not download the trained models from Hugging Face.\n\n"
+            f"Repository: {REPO_ID}\n"
+            "Check that the repository is public and contains:\n"
+            f"- {CLASSIFIER_FILENAME}\n"
+            f"- {SEGMENTATION_FILENAME}\n"
+            f"- {CLASS_NAMES_FILENAME}\n\n"
+            f"Original error: {error}"
         ) from error
 
 
@@ -94,20 +97,18 @@ def load_class_names(class_names_path):
         "r",
         encoding="utf-8"
     ) as file:
-
         class_names = json.load(file)
 
     if isinstance(class_names, list):
-
         names = class_names
 
     elif isinstance(class_names, dict):
 
+        # Format: {"blast": 0, "brown_spot": 1, ...}
         if all(
             isinstance(value, int)
             for value in class_names.values()
         ):
-
             names = [
                 name
                 for name, index in sorted(
@@ -116,24 +117,38 @@ def load_class_names(class_names_path):
                 )
             ]
 
-        else:
+        # Format: {"0": "blast", "1": "brown_spot", ...}
+        elif all(
+            str(key).isdigit()
+            for key in class_names.keys()
+        ):
+            names = [
+                class_names[key]
+                for key in sorted(
+                    class_names.keys(),
+                    key=lambda value: int(value)
+                )
+            ]
 
+        else:
             raise ValueError(
-                "Unsupported class_names.json format."
+                "Unsupported class_names.json format. "
+                "Use a list, class-to-index dictionary, "
+                "or index-to-class dictionary."
             )
 
     else:
-
         raise ValueError(
-            "class_names.json must contain a list "
-            "or class-to-index dictionary."
+            "class_names.json must contain a list or dictionary."
         )
 
-    if not names:
-        raise ValueError("No class names found.")
+    names = [str(name) for name in names]
+
+    if len(names) == 0:
+        raise ValueError("No class names were found.")
 
     if len(names) != len(set(names)):
-        raise ValueError("Duplicate class names found.")
+        raise ValueError("Duplicate class names were found.")
 
     return names
 
@@ -151,7 +166,7 @@ class ResidualBlock(nn.Module):
         self.conv1 = nn.Conv2d(
             in_channels,
             out_channels,
-            3,
+            kernel_size=3,
             padding=1,
             bias=False
         )
@@ -163,7 +178,7 @@ class ResidualBlock(nn.Module):
         self.conv2 = nn.Conv2d(
             out_channels,
             out_channels,
-            3,
+            kernel_size=3,
             padding=1,
             bias=False
         )
@@ -176,27 +191,25 @@ class ResidualBlock(nn.Module):
                 nn.Conv2d(
                     in_channels,
                     out_channels,
-                    1,
+                    kernel_size=1,
                     bias=False
                 ),
                 nn.BatchNorm2d(out_channels)
             )
 
         else:
-
             self.shortcut = nn.Identity()
 
     def forward(self, x):
 
         identity = self.shortcut(x)
 
-        out = self.relu(
-            self.bn1(self.conv1(x))
-        )
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
 
-        out = self.bn2(
-            self.conv2(out)
-        )
+        out = self.conv2(out)
+        out = self.bn2(out)
 
         out = out + identity
 
@@ -217,7 +230,7 @@ class UpBlock(nn.Module):
         self.up = nn.ConvTranspose2d(
             in_channels,
             out_channels,
-            2,
+            kernel_size=2,
             stride=2
         )
 
@@ -279,7 +292,7 @@ class DeepResidualUNet(nn.Module):
         self.final_conv = nn.Conv2d(
             32,
             out_channels,
-            1
+            kernel_size=1
         )
 
     def forward(self, x):
@@ -316,20 +329,22 @@ class DeepResidualUNet(nn.Module):
 
 def extract_state_dict(checkpoint):
 
-    if isinstance(checkpoint, dict):
+    if not isinstance(checkpoint, dict):
+        raise ValueError(
+            "The segmentation checkpoint is not a dictionary."
+        )
 
-        for key in [
-            "model_state_dict",
-            "state_dict",
-            "model"
-        ]:
+    for key in [
+        "model_state_dict",
+        "state_dict",
+        "model"
+    ]:
 
-            if (
-                key in checkpoint
-                and isinstance(checkpoint[key], dict)
-            ):
-
-                return checkpoint[key]
+        if (
+            key in checkpoint
+            and isinstance(checkpoint[key], dict)
+        ):
+            return checkpoint[key]
 
     return checkpoint
 
@@ -341,11 +356,9 @@ def clean_state_dict(state_dict):
     for key, value in state_dict.items():
 
         while key.startswith("module."):
-
             key = key[len("module."):]
 
         while key.startswith("_orig_mod."):
-
             key = key[len("_orig_mod."):]
 
         cleaned[key] = value
@@ -356,27 +369,27 @@ def clean_state_dict(state_dict):
 def load_checkpoint(path):
 
     try:
-
         checkpoint = torch.load(
             path,
-            map_location=DEVICE,
+            map_location="cpu",
             weights_only=True
         )
 
     except TypeError:
-
+        # Compatibility with older PyTorch versions.
         checkpoint = torch.load(
             path,
-            map_location=DEVICE
+            map_location="cpu"
         )
+
+    except Exception as error:
+        raise RuntimeError(
+            "Unable to read the segmentation checkpoint. "
+            "Check that the uploaded .pth file is a valid "
+            "PyTorch state dictionary."
+        ) from error
 
     state_dict = extract_state_dict(checkpoint)
-
-    if not isinstance(state_dict, dict):
-
-        raise ValueError(
-            "Invalid segmentation checkpoint."
-        )
 
     return clean_state_dict(state_dict)
 
@@ -385,37 +398,42 @@ def load_checkpoint(path):
 # 6. LOAD TENSORFLOW CLASSIFIER
 # =========================================================
 
-@st.cache_resource
+@st.cache_resource(show_spinner="Loading EfficientNet-B0...")
 def load_classifier():
 
     classifier_path, _, class_names_path = download_models()
 
-    class_names = load_class_names(
-        class_names_path
-    )
+    class_names = load_class_names(class_names_path)
 
-    model = tf.keras.models.load_model(
-        classifier_path,
-        compile=False
-    )
+    try:
+        model = tf.keras.models.load_model(
+            classifier_path,
+            compile=False
+        )
+
+    except Exception as error:
+        raise RuntimeError(
+            "Could not load classifier_best.keras. "
+            "Check TensorFlow/Keras compatibility between "
+            "your training environment and Streamlit Cloud. "
+            f"Original error: {error}"
+        ) from error
 
     if isinstance(model.output_shape, list):
-
         raise ValueError(
             "Multiple classifier outputs are not supported."
         )
 
     if len(model.output_shape) != 2:
-
         raise ValueError(
-            "Expected classifier output shape "
-            "(batch, number_of_classes)."
+            f"Expected classifier output shape (batch, classes), "
+            f"but received {model.output_shape}."
         )
 
-    if model.output_shape[-1] != len(class_names):
-
+    if int(model.output_shape[-1]) != len(class_names):
         raise ValueError(
-            "Classifier output count does not match class names."
+            "The number of classifier outputs does not match "
+            "the number of class names in class_names.json."
         )
 
     return model, class_names
@@ -425,7 +443,7 @@ def load_classifier():
 # 7. LOAD SEGMENTATION MODEL
 # =========================================================
 
-@st.cache_resource
+@st.cache_resource(show_spinner="Loading Deep Residual U-Net...")
 def load_segmentation_model():
 
     _, segmentation_path, _ = download_models()
@@ -439,10 +457,20 @@ def load_segmentation_model():
         segmentation_path
     )
 
-    model.load_state_dict(
-        state_dict,
-        strict=True
-    )
+    try:
+        model.load_state_dict(
+            state_dict,
+            strict=True
+        )
+
+    except RuntimeError as error:
+        raise RuntimeError(
+            "The segmentation checkpoint does not match "
+            "the DeepResidualUNet architecture in app.py.\n\n"
+            "The model architecture in this file must be "
+            "identical to the architecture used during training.\n\n"
+            f"Checkpoint error: {error}"
+        ) from error
 
     model.to(DEVICE)
     model.eval()
@@ -461,7 +489,6 @@ def get_classifier_image_size(model):
     if isinstance(input_shape, list):
 
         if len(input_shape) != 1:
-
             raise ValueError(
                 "Multiple classifier inputs are not supported."
             )
@@ -472,7 +499,6 @@ def get_classifier_image_size(model):
     width = input_shape[2]
 
     if height is None or width is None:
-
         return (
             CLASSIFIER_DEFAULT_SIZE,
             CLASSIFIER_DEFAULT_SIZE
@@ -526,9 +552,9 @@ def preprocess_classifier(image, model):
         array = (array - mean) / std
 
     else:
-
         raise ValueError(
-            "Unknown classifier preprocessing method."
+            f"Unknown preprocessing setting: "
+            f"{CLASSIFIER_PREPROCESSING}"
         )
 
     array = np.expand_dims(
@@ -543,7 +569,70 @@ def preprocess_classifier(image, model):
 
 
 # =========================================================
-# 10. DISEASE CLASSIFICATION
+# 10. CLASSIFICATION OUTPUT CONVERSION
+# =========================================================
+
+def convert_predictions_to_probabilities(
+    model,
+    predictions
+):
+
+    predictions = np.asarray(
+        predictions,
+        dtype=np.float32
+    )
+
+    if not np.all(np.isfinite(predictions)):
+        raise ValueError(
+            "Classifier returned NaN or infinite values."
+        )
+
+    # Check the final layer activation.
+    final_layer = model.layers[-1]
+
+    activation_name = getattr(
+        getattr(final_layer, "activation", None),
+        "__name__",
+        ""
+    )
+
+    # Softmax outputs are already probabilities.
+    if activation_name == "softmax":
+
+        probabilities = predictions
+
+    # Sigmoid outputs are independent class scores.
+    elif activation_name == "sigmoid":
+
+        probabilities = np.clip(
+            predictions,
+            0.0,
+            1.0
+        )
+
+    # Linear outputs are treated as logits.
+    elif (
+        np.any(predictions < 0)
+        or np.any(predictions > 1)
+        or not np.isclose(
+            np.sum(predictions),
+            1.0,
+            atol=1e-3
+        )
+    ):
+
+        probabilities = tf.nn.softmax(
+            predictions
+        ).numpy()
+
+    else:
+        probabilities = predictions
+
+    return probabilities
+
+
+# =========================================================
+# 11. DISEASE CLASSIFICATION
 # =========================================================
 
 def predict_disease(model, image, class_names):
@@ -558,46 +647,33 @@ def predict_disease(model, image, class_names):
         training=False
     )
 
-    predictions = np.asarray(
-        predictions.numpy()[0],
-        dtype=np.float32
+    predictions = predictions.numpy()[0]
+
+    probabilities = convert_predictions_to_probabilities(
+        model,
+        predictions
     )
 
-    if not np.all(np.isfinite(predictions)):
-
-        raise ValueError(
-            "Classifier returned invalid predictions."
-        )
-
-    # If outputs are logits, convert them to probabilities.
-    if (
-        np.any(predictions < 0)
-        or not np.isclose(
-            np.sum(predictions),
-            1.0,
-            atol=1e-3
-        )
-    ):
-
-        predictions = tf.nn.softmax(
-            predictions
-        ).numpy()
-
     predicted_index = int(
-        np.argmax(predictions)
+        np.argmax(probabilities)
     )
 
     disease = class_names[predicted_index]
 
     confidence = float(
-        predictions[predicted_index] * 100
+        probabilities[predicted_index] * 100
     )
 
-    return disease, confidence, predictions
+    return (
+        disease,
+        confidence,
+        probabilities,
+        predicted_index
+    )
 
 
 # =========================================================
-# 11. FIND NESTED EFFICIENTNET BACKBONE
+# 12. FIND NESTED EFFICIENTNET BACKBONE
 # =========================================================
 
 def find_efficientnet_backbone(classifier):
@@ -609,36 +685,33 @@ def find_efficientnet_backbone(classifier):
         if isinstance(layer, tf.keras.Model):
 
             try:
-
                 output_shape = tuple(
                     layer.output.shape
                 )
 
                 if len(output_shape) == 4:
-
                     candidates.append(
                         (index, layer)
                     )
 
             except Exception:
-
                 continue
 
     if not candidates:
-
         raise ValueError(
-            "No nested 4D feature extractor was found. "
-            "Your classifier may be a flattened Functional model."
+            "No nested 4D feature-extractor model was found. "
+            "The classifier may have a flattened architecture "
+            "or a different EfficientNet structure."
         )
 
     return candidates[-1]
 
 
 # =========================================================
-# 12. BUILD GRAPH-CONNECTED GRAD-CAM MODEL
+# 13. BUILD GRAD-CAM MODEL
 # =========================================================
 
-@st.cache_resource
+@st.cache_resource(show_spinner="Preparing Grad-CAM...")
 def load_gradcam_model():
 
     classifier, class_names = load_classifier()
@@ -648,10 +721,23 @@ def load_gradcam_model():
     )
 
     try:
+        feature_shape = tuple(
+            backbone.output.shape
+        )
 
-        # Use the original classifier inputs.
-        # Do not use backbone.input here.
+    except Exception as error:
+        raise RuntimeError(
+            "Unable to inspect the EfficientNet backbone output."
+        ) from error
 
+    if len(feature_shape) != 4:
+        raise ValueError(
+            "The selected EfficientNet backbone does not output "
+            "4D convolutional feature maps. "
+            f"Received shape: {feature_shape}"
+        )
+
+    try:
         grad_model = tf.keras.Model(
             inputs=classifier.inputs,
             outputs=[
@@ -662,11 +748,10 @@ def load_gradcam_model():
         )
 
     except Exception as error:
-
         raise RuntimeError(
-            "Unable to connect the backbone feature maps "
-            "to the original classifier graph. "
-            "Your saved model architecture must be inspected."
+            "Unable to connect EfficientNet feature maps to "
+            "the classifier output. This may be caused by "
+            "a Keras version or model-graph compatibility issue."
         ) from error
 
     return {
@@ -674,12 +759,13 @@ def load_gradcam_model():
         "class_names": class_names,
         "backbone": backbone,
         "backbone_position": backbone_position,
-        "grad_model": grad_model
+        "grad_model": grad_model,
+        "feature_shape": feature_shape
     }
 
 
 # =========================================================
-# 13. NORMALIZE GRAD-CAM
+# 14. NORMALIZE GRAD-CAM
 # =========================================================
 
 def normalize_gradcam(cam):
@@ -697,22 +783,23 @@ def normalize_gradcam(cam):
     )
 
     if cam.size == 0:
-
         raise ValueError(
             "Grad-CAM heatmap is empty."
         )
 
-    low = float(np.min(cam))
-    high = float(np.max(cam))
+    minimum = float(np.min(cam))
+    maximum = float(np.max(cam))
 
-    if high - low < 1e-12:
-
-        return np.zeros_like(
-            cam,
-            dtype=np.float32
+    if maximum - minimum < 1e-12:
+        raise RuntimeError(
+            "Grad-CAM activation is constant or nearly zero."
         )
 
-    cam = (cam - low) / (high - low)
+    cam = (
+        cam - minimum
+    ) / (
+        maximum - minimum
+    )
 
     return np.clip(
         cam,
@@ -722,7 +809,7 @@ def normalize_gradcam(cam):
 
 
 # =========================================================
-# 14. GENERATE GRAD-CAM
+# 15. GENERATE GRAD-CAM
 # =========================================================
 
 def generate_gradcam(image, class_index):
@@ -730,17 +817,12 @@ def generate_gradcam(image, class_index):
     gradcam_data = load_gradcam_model()
 
     grad_model = gradcam_data["grad_model"]
-
     classifier = gradcam_data["classifier"]
 
     input_tensor = preprocess_classifier(
         image,
         classifier
     )
-
-    # ---------------------------------------------
-    # FORWARD PASS
-    # ---------------------------------------------
 
     with tf.GradientTape() as tape:
 
@@ -750,16 +832,14 @@ def generate_gradcam(image, class_index):
         )
 
         if len(feature_maps.shape) != 4:
-
             raise ValueError(
-                "Grad-CAM feature maps must be 4D. "
-                f"Received {feature_maps.shape}"
+                "Grad-CAM requires 4D convolutional features. "
+                f"Received: {feature_maps.shape}"
             )
 
         if len(predictions.shape) != 2:
-
             raise ValueError(
-                "Classifier predictions must be 2D."
+                "Classifier predictions must have 2 dimensions."
             )
 
         number_of_classes = int(
@@ -767,16 +847,11 @@ def generate_gradcam(image, class_index):
         )
 
         if not 0 <= class_index < number_of_classes:
-
             raise ValueError(
                 "Invalid Grad-CAM class index."
             )
 
         class_score = predictions[:, class_index]
-
-    # ---------------------------------------------
-    # GRADIENT CALCULATION
-    # ---------------------------------------------
 
     gradients = tape.gradient(
         class_score,
@@ -784,10 +859,10 @@ def generate_gradcam(image, class_index):
     )
 
     if gradients is None:
-
         raise RuntimeError(
-            "Gradients are None. The feature maps are "
-            "disconnected from the classifier output."
+            "Grad-CAM gradients are None. "
+            "The selected feature maps are disconnected "
+            "from the classifier output."
         )
 
     gradients = tf.cast(
@@ -802,24 +877,24 @@ def generate_gradcam(image, class_index):
 
     gradient_values = gradients.numpy()
 
+    if not np.all(np.isfinite(gradient_values)):
+        raise RuntimeError(
+            "Grad-CAM gradients contain invalid values."
+        )
+
     gradient_max = float(
         np.max(np.abs(gradient_values))
     )
 
-    if (
-        not np.all(np.isfinite(gradient_values))
-        or gradient_max < 1e-12
-    ):
-
+    if gradient_max < 1e-12:
         raise RuntimeError(
-            "Gradients are zero or invalid. Check model "
-            "architecture, preprocessing and deployed versions."
+            "Grad-CAM gradients are almost zero. "
+            "Check the selected feature layer, model graph, "
+            "preprocessing and TensorFlow/Keras versions."
         )
 
-    # ---------------------------------------------
-    # STANDARD GRAD-CAM
-    # ---------------------------------------------
-
+    # Standard Grad-CAM:
+    # Average gradients over spatial dimensions.
     weights = tf.reduce_mean(
         gradients,
         axis=(1, 2),
@@ -837,59 +912,17 @@ def generate_gradcam(image, class_index):
 
     cam = cam_tensor[0].numpy()
 
-    # ---------------------------------------------
-    # FALLBACK FOR NEAR-ZERO STANDARD CAM
-    # ---------------------------------------------
-
-    # This uses absolute gradient weights.
-    # It is a gradient-magnitude fallback, not
-    # mathematically standard positive-only Grad-CAM.
-
     if (
         not np.all(np.isfinite(cam))
         or float(np.max(cam)) < 1e-12
     ):
-
-        absolute_weights = tf.reduce_mean(
-            tf.abs(gradients),
-            axis=(1, 2),
-            keepdims=True
-        )
-
-        fallback_cam = tf.reduce_sum(
-            tf.abs(feature_maps) * absolute_weights,
-            axis=-1
-        )
-
-        fallback_cam = tf.nn.relu(
-            fallback_cam
-        )
-
-        cam = fallback_cam[0].numpy()
-
-    # ---------------------------------------------
-    # VALIDATE
-    # ---------------------------------------------
-
-    if (
-        not np.all(np.isfinite(cam))
-        or float(np.max(cam)) < 1e-12
-    ):
-
         raise RuntimeError(
-            "Grad-CAM is almost zero. The selected feature "
-            "maps are not producing a usable activation map."
+            "The standard Grad-CAM activation is zero. "
+            "No valid Grad-CAM heatmap can be generated "
+            "from this selected feature layer."
         )
-
-    # ---------------------------------------------
-    # NORMALIZE
-    # ---------------------------------------------
 
     cam = normalize_gradcam(cam)
-
-    # ---------------------------------------------
-    # RESIZE
-    # ---------------------------------------------
 
     original_width, original_height = image.size
 
@@ -908,7 +941,7 @@ def generate_gradcam(image, class_index):
 
 
 # =========================================================
-# 15. CREATE GRAD-CAM OVERLAY
+# 16. CREATE GRAD-CAM OVERLAY
 # =========================================================
 
 def create_gradcam_overlay(image, cam):
@@ -919,7 +952,10 @@ def create_gradcam_overlay(image, cam):
 
     cam = cv2.resize(
         np.asarray(cam, dtype=np.float32),
-        (original.shape[1], original.shape[0]),
+        (
+            original.shape[1],
+            original.shape[0]
+        ),
         interpolation=cv2.INTER_LINEAR
     )
 
@@ -955,7 +991,7 @@ def create_gradcam_overlay(image, cam):
 
 
 # =========================================================
-# 16. SEGMENTATION PREPROCESSING
+# 17. SEGMENTATION PREPROCESSING
 # =========================================================
 
 def preprocess_segmentation(image):
@@ -977,7 +1013,9 @@ def preprocess_segmentation(image):
 
     tensor = torch.from_numpy(array)
 
-    tensor = tensor.permute(2, 0, 1)
+    tensor = tensor.permute(
+        2, 0, 1
+    )
 
     tensor = tensor.unsqueeze(0)
 
@@ -985,7 +1023,7 @@ def preprocess_segmentation(image):
 
 
 # =========================================================
-# 17. DISEASE SEGMENTATION
+# 18. DISEASE SEGMENTATION
 # =========================================================
 
 def predict_disease_mask(model, image):
@@ -996,7 +1034,9 @@ def predict_disease_mask(model, image):
 
     with torch.no_grad():
 
-        logits = model(input_tensor)
+        logits = model(
+            input_tensor
+        )
 
         probabilities = torch.sigmoid(
             logits
@@ -1011,7 +1051,7 @@ def predict_disease_mask(model, image):
 
 
 # =========================================================
-# 18. APPROXIMATE LEAF MASK
+# 19. APPROXIMATE LEAF MASK
 # =========================================================
 
 def create_approximate_leaf_mask(image):
@@ -1026,11 +1066,13 @@ def create_approximate_leaf_mask(image):
     )
 
     lower = np.array(
-        [5, 25, 25]
+        [5, 25, 25],
+        dtype=np.uint8
     )
 
     upper = np.array(
-        [100, 255, 255]
+        [100, 255, 255],
+        dtype=np.uint8
     )
 
     mask = cv2.inRange(
@@ -1079,13 +1121,13 @@ def create_approximate_leaf_mask(image):
 
 
 # =========================================================
-# 19. DISEASE SEVERITY
+# 20. DISEASE SEVERITY
 # =========================================================
 
 def calculate_severity(disease_mask, leaf_mask):
 
     disease_mask = cv2.resize(
-        disease_mask,
+        disease_mask.astype(np.uint8),
         (
             leaf_mask.shape[1],
             leaf_mask.shape[0]
@@ -1103,12 +1145,11 @@ def calculate_severity(disease_mask, leaf_mask):
     ).sum()
 
     if leaf_pixels == 0:
-
         return None
 
     severity = (
         disease_pixels / leaf_pixels
-    ) * 100
+    ) * 100.0
 
     return float(
         np.clip(severity, 0, 100)
@@ -1116,7 +1157,7 @@ def calculate_severity(disease_mask, leaf_mask):
 
 
 # =========================================================
-# 20. SEGMENTATION OVERLAY
+# 21. SEGMENTATION VISUALIZATION
 # =========================================================
 
 def create_segmentation_overlay(image, disease_mask):
@@ -1151,20 +1192,21 @@ def create_segmentation_overlay(image, disease_mask):
 def create_mask_image(mask):
 
     return (
-        mask * 255
-    ).astype(np.uint8)
+        (mask > 0).astype(np.uint8) * 255
+    )
 
 
 # =========================================================
-# 21. DISEASE-SPECIFIC RECOMMENDED ACTIONS
+# 22. DISEASE-SPECIFIC RECOMMENDED ACTIONS
 # =========================================================
 
 DISEASE_ACTIONS = {
 
     "bacterial_leaf_blight": [
         "Inspect nearby plants for similar symptoms.",
-        "Remove heavily affected plant material where appropriate.",
-        "Avoid unnecessary movement through wet crops.",
+        "Record whether the affected area is increasing.",
+        "Maintain field hygiene and avoid unnecessary movement "
+        "through wet crops.",
         "Seek local agricultural guidance for field management."
     ],
 
@@ -1177,7 +1219,7 @@ DISEASE_ACTIONS = {
 
     "bacterial_panicle_blight": [
         "Inspect panicles in nearby plants.",
-        "Record affected field area and crop growth stage.",
+        "Record the affected field area and crop growth stage.",
         "Consult a local agricultural expert."
     ],
 
@@ -1190,7 +1232,7 @@ DISEASE_ACTIONS = {
     "blast": [
         "Monitor leaves and panicles for additional symptoms.",
         "Check nearby areas for disease spread.",
-        "Consult an agricultural expert."
+        "Consult an agricultural expert for confirmation."
     ],
 
     "brown_spot": [
@@ -1244,7 +1286,7 @@ DISEASE_ACTIONS = {
 
 
 # =========================================================
-# 22. STREAMLIT USER INTERFACE
+# 23. STREAMLIT USER INTERFACE
 # =========================================================
 
 st.title(
@@ -1289,23 +1331,20 @@ uploaded_file = st.file_uploader(
 
 
 # =========================================================
-# 23. RUN PREDICTION
+# 24. RUN PREDICTION
 # =========================================================
 
 if uploaded_file is not None:
 
     try:
-
         image = Image.open(
             uploaded_file
         ).convert("RGB")
 
     except Exception:
-
         st.error(
             "Unable to open the uploaded image."
         )
-
         st.stop()
 
     st.subheader(
@@ -1323,29 +1362,40 @@ if uploaded_file is not None:
         type="primary"
     ):
 
+        # ---------------------------------------------
+        # LOAD MODELS
+        # ---------------------------------------------
+
         try:
-
-            # ---------------------------------------------
-            # LOAD MODELS
-            # ---------------------------------------------
-
             with st.spinner(
                 "Loading trained models..."
             ):
-
                 classifier, class_names = load_classifier()
 
                 segmentation_model = load_segmentation_model()
 
-            # ---------------------------------------------
-            # CLASSIFICATION
-            # ---------------------------------------------
+        except Exception as error:
+            st.error(
+                "Model loading failed. Check your Hugging Face "
+                "files, model architecture and package versions."
+            )
+            st.exception(error)
+            st.stop()
 
+        # ---------------------------------------------
+        # CLASSIFICATION
+        # ---------------------------------------------
+
+        try:
             with st.spinner(
                 "Predicting paddy disease..."
             ):
-
-                disease, confidence, probabilities = predict_disease(
+                (
+                    disease,
+                    confidence,
+                    probabilities,
+                    class_index
+                ) = predict_disease(
                     classifier,
                     image,
                     class_names
@@ -1358,33 +1408,26 @@ if uploaded_file is not None:
             col1, col2 = st.columns(2)
 
             with col1:
-
                 st.metric(
                     "Predicted Disease",
                     disease.replace("_", " ").title()
                 )
 
             with col2:
-
                 st.metric(
-                    "Classification Confidence",
+                    "Classification Score",
                     f"{confidence:.2f}%"
                 )
 
-            # ---------------------------------------------
-            # CLASS PROBABILITIES
-            # ---------------------------------------------
-
             with st.expander(
-                "View all disease probabilities"
+                "View all disease scores"
             ):
-
                 probability_data = {
                     "Disease": [
                         name.replace("_", " ").title()
                         for name in class_names
                     ],
-                    "Probability (%)": [
+                    "Score (%)": [
                         round(float(value) * 100, 2)
                         for value in probabilities
                     ]
@@ -1392,25 +1435,29 @@ if uploaded_file is not None:
 
                 st.dataframe(
                     probability_data,
-                    use_container_width=True
+                    use_container_width=True,
+                    hide_index=True
                 )
 
-            # ---------------------------------------------
-            # GRAD-CAM
-            # ---------------------------------------------
-
-            st.subheader(
-                "Grad-CAM Visualization"
+        except Exception as error:
+            st.error(
+                "Disease classification failed."
             )
+            st.exception(error)
+            st.stop()
 
+        # ---------------------------------------------
+        # GRAD-CAM
+        # ---------------------------------------------
+
+        st.subheader(
+            "Grad-CAM Visualization"
+        )
+
+        try:
             with st.spinner(
                 "Generating Grad-CAM..."
             ):
-
-                class_index = int(
-                    np.argmax(probabilities)
-                )
-
                 cam = generate_gradcam(
                     image,
                     class_index
@@ -1426,7 +1473,6 @@ if uploaded_file is not None:
             col1, col2, col3 = st.columns(3)
 
             with col1:
-
                 st.image(
                     image,
                     caption="Original image",
@@ -1434,7 +1480,6 @@ if uploaded_file is not None:
                 )
 
             with col2:
-
                 st.image(
                     gradcam_heatmap,
                     caption="Grad-CAM heatmap",
@@ -1442,21 +1487,32 @@ if uploaded_file is not None:
                 )
 
             with col3:
-
                 st.image(
                     gradcam_overlay,
                     caption="Grad-CAM overlay",
                     use_container_width=True
                 )
 
-            # ---------------------------------------------
-            # SEGMENTATION
-            # ---------------------------------------------
+        except Exception as error:
+            st.warning(
+                "Grad-CAM could not be generated. "
+                "The classification result is available, "
+                "but the explanation map is unavailable."
+            )
+            st.exception(error)
 
+        # ---------------------------------------------
+        # SEGMENTATION
+        # ---------------------------------------------
+
+        st.subheader(
+            "Segmentation Results"
+        )
+
+        try:
             with st.spinner(
                 "Generating disease segmentation..."
             ):
-
                 disease_mask = predict_disease_mask(
                     segmentation_model,
                     image
@@ -1474,24 +1530,19 @@ if uploaded_file is not None:
                     resized_image
                 )
 
-                severity = calculate_severity(
-                    disease_mask,
-                    leaf_mask
-                )
-
                 segmentation_overlay = create_segmentation_overlay(
                     image,
                     disease_mask
                 )
 
-            st.subheader(
-                "Segmentation Results"
-            )
+                severity = calculate_severity(
+                    disease_mask,
+                    leaf_mask
+                )
 
             col1, col2 = st.columns(2)
 
             with col1:
-
                 st.image(
                     create_mask_image(disease_mask),
                     caption="Predicted disease-region mask",
@@ -1499,98 +1550,93 @@ if uploaded_file is not None:
                 )
 
             with col2:
-
                 st.image(
                     segmentation_overlay,
                     caption="Disease-region overlay",
                     use_container_width=True
                 )
 
-            # ---------------------------------------------
-            # LEAF MASK
-            # ---------------------------------------------
-
             with st.expander(
                 "View approximate leaf mask"
             ):
-
                 st.image(
                     create_mask_image(leaf_mask),
                     caption="HSV-based approximate leaf mask",
                     use_container_width=True
                 )
 
-            # ---------------------------------------------
-            # SEVERITY
-            # ---------------------------------------------
-
-            st.subheader(
-                "Disease Severity Analysis"
-            )
-
-            if severity is not None:
-
-                st.metric(
-                    "Estimated Disease Severity",
-                    f"{severity:.2f}%"
-                )
-
-                st.progress(
-                    int(round(severity))
-                )
-
-                st.caption(
-                    "Estimated percentage of leaf-mask pixels "
-                    "covered by the predicted disease mask. "
-                    "Accuracy depends on segmentation and leaf-mask quality."
-                )
-
-            else:
-
-                st.warning(
-                    "Could not identify the leaf region. "
-                    "Severity could not be calculated."
-                )
-
-            # ---------------------------------------------
-            # RECOMMENDED ACTIONS
-            # ---------------------------------------------
-
-            st.subheader(
-                "Recommended Actions"
-            )
-
-            actions = DISEASE_ACTIONS.get(
-                disease,
-                [
-                    "Consult a local agricultural expert "
-                    "for confirmation."
-                ]
-            )
-
-            for action in actions:
-
-                st.write(
-                    "•", action
-                )
-
-            st.success(
-                "Image analysis completed successfully."
-            )
-
         except Exception as error:
-
             st.error(
-                "The application encountered an error. "
-                "Check model architecture, checkpoints "
-                "and preprocessing."
+                "Segmentation failed. Check the Deep Residual "
+                "U-Net architecture, checkpoint and preprocessing."
+            )
+            st.exception(error)
+            severity = None
+
+        # ---------------------------------------------
+        # SEVERITY
+        # ---------------------------------------------
+
+        st.subheader(
+            "Disease Severity Analysis"
+        )
+
+        if severity is not None:
+
+            st.metric(
+                "Estimated Disease Severity",
+                f"{severity:.2f}%"
             )
 
-            st.exception(error)
+            st.progress(
+                int(
+                    np.clip(
+                        round(severity),
+                        0,
+                        100
+                    )
+                )
+            )
+
+            st.caption(
+                "Estimated percentage of approximate leaf-region "
+                "pixels covered by the predicted disease mask. "
+                "This is an image-based estimate, not a laboratory "
+                "or field-validated severity measurement."
+            )
+
+        else:
+            st.warning(
+                "Severity could not be calculated."
+            )
+
+        # ---------------------------------------------
+        # RECOMMENDED ACTIONS
+        # ---------------------------------------------
+
+        st.subheader(
+            "Recommended Actions"
+        )
+
+        actions = DISEASE_ACTIONS.get(
+            disease,
+            [
+                "Seek confirmation from a local agricultural expert."
+            ]
+        )
+
+        for action in actions:
+            st.write(
+                f"• {action}"
+            )
+
+        st.success(
+            "Image analysis completed."
+        )
 
 
 # =========================================================
-# 24. FOOTER
+# 25. FOOTER
 # =========================================================
 
 st.divider()
