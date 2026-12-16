@@ -1,6 +1,5 @@
 
 import json
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -30,7 +29,7 @@ CLASSIFIER_FILENAME = "classifier_best.keras"
 SEGMENTATION_FILENAME = "segmentation_best.pth"
 CLASS_NAMES_FILENAME = "class_names.json"
 
-# Must match classifier training preprocessing.
+# MUST match classifier training preprocessing.
 CLASSIFIER_PREPROCESSING = "rescale_0_1"
 
 CLASSIFIER_DEFAULT_SIZE = 224
@@ -44,7 +43,7 @@ DEVICE = torch.device(
 
 
 # =========================================================
-# 2. DOWNLOAD MODEL FILES FROM HUGGING FACE
+# 2. DOWNLOAD MODEL FILES
 # =========================================================
 
 @st.cache_resource(show_spinner="Downloading trained models...")
@@ -80,7 +79,7 @@ def download_models():
 
         raise RuntimeError(
             "Unable to download model files from Hugging Face. "
-            "Check repository visibility, filenames and access."
+            "Check repository visibility and filenames."
         ) from error
 
 
@@ -120,7 +119,7 @@ def load_class_names(class_names_path):
         else:
 
             raise ValueError(
-                "Unsupported class_names.json dictionary format."
+                "Unsupported class_names.json format."
             )
 
     else:
@@ -132,15 +131,11 @@ def load_class_names(class_names_path):
 
     if not names:
 
-        raise ValueError(
-            "No class names were found."
-        )
+        raise ValueError("No class names found.")
 
     if len(names) != len(set(names)):
 
-        raise ValueError(
-            "Duplicate class names were found."
-        )
+        raise ValueError("Duplicate class names found.")
 
     return names
 
@@ -158,7 +153,7 @@ class ResidualBlock(nn.Module):
         self.conv1 = nn.Conv2d(
             in_channels,
             out_channels,
-            kernel_size=3,
+            3,
             padding=1,
             bias=False
         )
@@ -170,7 +165,7 @@ class ResidualBlock(nn.Module):
         self.conv2 = nn.Conv2d(
             out_channels,
             out_channels,
-            kernel_size=3,
+            3,
             padding=1,
             bias=False
         )
@@ -183,7 +178,7 @@ class ResidualBlock(nn.Module):
                 nn.Conv2d(
                     in_channels,
                     out_channels,
-                    kernel_size=1,
+                    1,
                     bias=False
                 ),
                 nn.BatchNorm2d(out_channels)
@@ -224,7 +219,7 @@ class UpBlock(nn.Module):
         self.up = nn.ConvTranspose2d(
             in_channels,
             out_channels,
-            kernel_size=2,
+            2,
             stride=2
         )
 
@@ -286,7 +281,7 @@ class DeepResidualUNet(nn.Module):
         self.final_conv = nn.Conv2d(
             32,
             out_channels,
-            kernel_size=1
+            1
         )
 
     def forward(self, x):
@@ -382,7 +377,7 @@ def load_checkpoint(path):
     if not isinstance(state_dict, dict):
 
         raise ValueError(
-            "Invalid segmentation checkpoint format."
+            "Invalid segmentation checkpoint."
         )
 
     return clean_state_dict(state_dict)
@@ -422,15 +417,14 @@ def load_classifier():
     if model.output_shape[-1] != len(class_names):
 
         raise ValueError(
-            "Classifier output count does not match "
-            "class_names.json."
+            "Classifier output count does not match class names."
         )
 
     return model, class_names
 
 
 # =========================================================
-# 7. LOAD PYTORCH SEGMENTATION MODEL
+# 7. LOAD SEGMENTATION MODEL
 # =========================================================
 
 @st.cache_resource
@@ -453,7 +447,6 @@ def load_segmentation_model():
     )
 
     model.to(DEVICE)
-
     model.eval()
 
     return model
@@ -567,14 +560,9 @@ def predict_disease(model, image, class_names):
         training=False
     )
 
-    if isinstance(predictions, (list, tuple)):
-
-        raise ValueError(
-            "Multiple classifier outputs are not supported."
-        )
-
     predictions = predictions.numpy()[0]
 
+    # Convert logits to probabilities if needed.
     if (
         np.any(predictions < 0)
         or not np.isclose(
@@ -626,9 +614,8 @@ def find_efficientnet_backbone(classifier):
                 return layer, index
 
     raise ValueError(
-        "Could not find a nested EfficientNet backbone "
-        "with a 4D spatial output. Check your classifier "
-        "architecture."
+        "Nested EfficientNet backbone with a 4D output "
+        "was not found. Inspect classifier.summary()."
     )
 
 
@@ -654,7 +641,59 @@ def load_gradcam_model():
 
 
 # =========================================================
-# 13. GENERATE GRAD-CAM
+# 13. NORMALIZE GRAD-CAM HEATMAP
+# =========================================================
+
+def normalize_gradcam(cam):
+
+    cam = np.asarray(
+        cam,
+        dtype=np.float32
+    )
+
+    cam = np.nan_to_num(
+        cam,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0
+    )
+
+    if cam.size == 0:
+
+        raise ValueError(
+            "Grad-CAM produced an empty heatmap."
+        )
+
+    # Percentile normalization improves contrast
+    # while reducing the influence of extreme values.
+    low = np.percentile(cam, 1)
+    high = np.percentile(cam, 99)
+
+    if high - low < 1e-8:
+
+        low = np.min(cam)
+        high = np.max(cam)
+
+    if high - low < 1e-8:
+
+        return np.zeros_like(
+            cam,
+            dtype=np.float32
+        )
+
+    cam = (cam - low) / (high - low)
+
+    cam = np.clip(
+        cam,
+        0.0,
+        1.0
+    )
+
+    return cam.astype(np.float32)
+
+
+# =========================================================
+# 14. GENERATE IMPROVED GRAD-CAM
 # =========================================================
 
 def generate_gradcam(image, class_index):
@@ -674,15 +713,16 @@ def generate_gradcam(image, class_index):
         classifier
     )
 
+    # -----------------------------------------------------
+    # FORWARD PASS
+    # -----------------------------------------------------
+
     with tf.GradientTape() as tape:
 
         x = input_tensor
 
         conv_outputs = None
 
-        # Run the top-level classifier layers in order.
-        # The nested EfficientNet output is the Grad-CAM
-        # feature map.
         for index, layer in enumerate(classifier.layers):
 
             if isinstance(
@@ -721,8 +761,13 @@ def generate_gradcam(image, class_index):
         if len(conv_outputs.shape) != 4:
 
             raise ValueError(
-                "Grad-CAM requires a 4D feature map. "
-                f"Received: {conv_outputs.shape}"
+                "Expected 4D feature maps for Grad-CAM."
+            )
+
+        if predictions.shape[-1] is None:
+
+            raise ValueError(
+                "Classifier output class dimension is unknown."
             )
 
         number_of_classes = int(
@@ -732,10 +777,14 @@ def generate_gradcam(image, class_index):
         if not 0 <= class_index < number_of_classes:
 
             raise ValueError(
-                f"Invalid Grad-CAM class index: {class_index}"
+                "Invalid Grad-CAM class index."
             )
 
         class_score = predictions[:, class_index]
+
+    # -----------------------------------------------------
+    # GRADIENT CALCULATION
+    # -----------------------------------------------------
 
     gradients = tape.gradient(
         class_score,
@@ -745,13 +794,20 @@ def generate_gradcam(image, class_index):
     if gradients is None:
 
         raise RuntimeError(
-            "Grad-CAM gradients are None. "
-            "The backbone feature maps may not be connected "
-            "to the classifier output."
+            "Gradients are None. The selected feature maps "
+            "are not connected to the classifier output."
         )
 
+    # -----------------------------------------------------
+    # STANDARD GRAD-CAM
+    # -----------------------------------------------------
+
+    positive_gradients = tf.nn.relu(
+        gradients
+    )
+
     weights = tf.reduce_mean(
-        gradients,
+        positive_gradients,
         axis=(1, 2),
         keepdims=True
     )
@@ -767,28 +823,61 @@ def generate_gradcam(image, class_index):
 
     cam = cam_tensor[0].numpy()
 
-    cam = np.asarray(
-        cam,
-        dtype=np.float32
-    )
+    # -----------------------------------------------------
+    # FALLBACK: ABSOLUTE GRADIENT WEIGHTS
+    # -----------------------------------------------------
 
-    cam_min = np.min(cam)
-    cam_max = np.max(cam)
+    # If positive gradients produce an almost-zero map,
+    # use the magnitude of gradients instead.
+    # This remains gradient-based and class-specific,
+    # but is not standard positive-only Grad-CAM.
 
-    if cam_max > cam_min:
+    if (
+        not np.all(np.isfinite(cam))
+        or float(np.max(cam)) < 1e-8
+    ):
 
-        cam = (
-            cam - cam_min
-        ) / (
-            cam_max - cam_min
+        absolute_weights = tf.reduce_mean(
+            tf.abs(gradients),
+            axis=(1, 2),
+            keepdims=True
         )
 
-    else:
-
-        cam = np.zeros_like(
-            cam,
-            dtype=np.float32
+        fallback_cam = tf.reduce_sum(
+            conv_outputs * absolute_weights,
+            axis=-1
         )
+
+        fallback_cam = tf.nn.relu(
+            fallback_cam
+        )
+
+        cam = fallback_cam[0].numpy()
+
+    # -----------------------------------------------------
+    # CHECK RESULT
+    # -----------------------------------------------------
+
+    if (
+        not np.all(np.isfinite(cam))
+        or float(np.max(cam)) < 1e-8
+    ):
+
+        raise RuntimeError(
+            "Grad-CAM is almost zero even after the "
+            "gradient-magnitude fallback. Check the "
+            "classifier architecture and training."
+        )
+
+    # -----------------------------------------------------
+    # NORMALIZE
+    # -----------------------------------------------------
+
+    cam = normalize_gradcam(cam)
+
+    # -----------------------------------------------------
+    # RESIZE TO ORIGINAL IMAGE
+    # -----------------------------------------------------
 
     original_width, original_height = image.size
 
@@ -798,18 +887,16 @@ def generate_gradcam(image, class_index):
             original_width,
             original_height
         ),
-        interpolation=cv2.INTER_LINEAR
+        interpolation=cv2.INTER_CUBIC
     )
 
-    return np.clip(
-        cam,
-        0.0,
-        1.0
-    )
+    cam = normalize_gradcam(cam)
+
+    return cam
 
 
 # =========================================================
-# 14. GRAD-CAM OVERLAY
+# 15. CREATE GRAD-CAM OVERLAY
 # =========================================================
 
 def create_gradcam_overlay(image, cam):
@@ -818,8 +905,19 @@ def create_gradcam_overlay(image, cam):
         image.convert("RGB")
     ).astype(np.uint8)
 
+    cam = np.asarray(
+        cam,
+        dtype=np.float32
+    )
+
+    cam = np.clip(
+        cam,
+        0.0,
+        1.0
+    )
+
     heatmap = np.uint8(
-        np.clip(cam, 0, 1) * 255
+        cam * 255
     )
 
     heatmap = cv2.applyColorMap(
@@ -832,7 +930,7 @@ def create_gradcam_overlay(image, cam):
         cv2.COLOR_BGR2RGB
     )
 
-    return cv2.addWeighted(
+    overlay = cv2.addWeighted(
         original,
         0.55,
         heatmap,
@@ -840,9 +938,11 @@ def create_gradcam_overlay(image, cam):
         0
     )
 
+    return overlay
+
 
 # =========================================================
-# 15. SEGMENTATION PREPROCESSING
+# 16. SEGMENTATION PREPROCESSING
 # =========================================================
 
 def preprocess_segmentation(image):
@@ -872,7 +972,7 @@ def preprocess_segmentation(image):
 
 
 # =========================================================
-# 16. DISEASE SEGMENTATION
+# 17. DISEASE SEGMENTATION
 # =========================================================
 
 def predict_disease_mask(model, image):
@@ -898,7 +998,7 @@ def predict_disease_mask(model, image):
 
 
 # =========================================================
-# 17. APPROXIMATE LEAF MASK
+# 18. APPROXIMATE LEAF MASK
 # =========================================================
 
 def create_approximate_leaf_mask(image):
@@ -966,7 +1066,7 @@ def create_approximate_leaf_mask(image):
 
 
 # =========================================================
-# 18. DISEASE SEVERITY
+# 19. DISEASE SEVERITY
 # =========================================================
 
 def calculate_severity(disease_mask, leaf_mask):
@@ -1003,7 +1103,7 @@ def calculate_severity(disease_mask, leaf_mask):
 
 
 # =========================================================
-# 19. SEGMENTATION OVERLAY
+# 20. SEGMENTATION OVERLAY
 # =========================================================
 
 def create_segmentation_overlay(image, disease_mask):
@@ -1043,7 +1143,7 @@ def create_mask_image(mask):
 
 
 # =========================================================
-# 20. DISEASE-SPECIFIC RECOMMENDED ACTIONS
+# 21. DISEASE-SPECIFIC RECOMMENDED ACTIONS
 # =========================================================
 
 DISEASE_ACTIONS = {
@@ -1132,7 +1232,7 @@ DISEASE_ACTIONS = {
 
 
 # =========================================================
-# 21. STREAMLIT USER INTERFACE
+# 22. STREAMLIT USER INTERFACE
 # =========================================================
 
 st.title(
@@ -1177,7 +1277,7 @@ uploaded_file = st.file_uploader(
 
 
 # =========================================================
-# 22. RUN PREDICTION
+# 23. RUN PREDICTION
 # =========================================================
 
 if uploaded_file is not None:
@@ -1287,6 +1387,10 @@ if uploaded_file is not None:
             # GRAD-CAM
             # ---------------------------------------------
 
+            st.subheader(
+                "Grad-CAM Visualization"
+            )
+
             with st.spinner(
                 "Generating Grad-CAM..."
             ):
@@ -1304,10 +1408,6 @@ if uploaded_file is not None:
                     image,
                     cam
                 )
-
-            st.subheader(
-                "Grad-CAM Visualization"
-            )
 
             col1, col2 = st.columns(2)
 
@@ -1385,7 +1485,7 @@ if uploaded_file is not None:
                 )
 
             # ---------------------------------------------
-            # APPROXIMATE LEAF MASK
+            # LEAF MASK
             # ---------------------------------------------
 
             with st.expander(
@@ -1460,15 +1560,15 @@ if uploaded_file is not None:
 
             st.error(
                 "The application encountered an error. "
-                "Check the model architecture, checkpoints, "
-                "preprocessing and class names."
+                "Check model architecture, checkpoints "
+                "and preprocessing."
             )
 
             st.exception(error)
 
 
 # =========================================================
-# 23. FOOTER
+# 24. FOOTER
 # =========================================================
 
 st.divider()
