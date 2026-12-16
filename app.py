@@ -26,16 +26,11 @@ st.set_page_config(
 
 REPO_ID = "jaggu11jj/paddy-disease-models"
 
-# This filename must match the TensorFlow model uploaded
-# to your Hugging Face repository.
 CLASSIFIER_FILENAME = "classifier_best.keras"
-
-# PyTorch Deep Residual U-Net checkpoint.
 SEGMENTATION_FILENAME = "segmentation_best.pth"
-
 CLASS_NAMES_FILENAME = "class_names.json"
 
-# Must match your classifier training preprocessing.
+# Must match classifier training preprocessing.
 CLASSIFIER_PREPROCESSING = "rescale_0_1"
 
 CLASSIFIER_DEFAULT_SIZE = 224
@@ -103,12 +98,10 @@ def load_class_names(class_names_path):
 
         class_names = json.load(file)
 
-    # Support a list of class names.
     if isinstance(class_names, list):
 
         names = class_names
 
-    # Support a class_to_idx dictionary.
     elif isinstance(class_names, dict):
 
         if all(
@@ -134,13 +127,19 @@ def load_class_names(class_names_path):
 
         raise ValueError(
             "class_names.json must contain a list "
-            "or a class-to-index dictionary."
+            "or class-to-index dictionary."
         )
 
     if not names:
 
         raise ValueError(
             "No class names were found."
+        )
+
+    if len(names) != len(set(names)):
+
+        raise ValueError(
+            "Duplicate class names were found."
         )
 
     return names
@@ -363,11 +362,20 @@ def clean_state_dict(state_dict):
 
 def load_checkpoint(path):
 
-    checkpoint = torch.load(
-        path,
-        map_location=DEVICE,
-        weights_only=True
-    )
+    try:
+
+        checkpoint = torch.load(
+            path,
+            map_location=DEVICE,
+            weights_only=True
+        )
+
+    except TypeError:
+
+        checkpoint = torch.load(
+            path,
+            map_location=DEVICE
+        )
 
     state_dict = extract_state_dict(checkpoint)
 
@@ -415,7 +423,7 @@ def load_classifier():
 
         raise ValueError(
             "Classifier output count does not match "
-            "the class_names.json file."
+            "class_names.json."
         )
 
     return model, class_names
@@ -559,6 +567,12 @@ def predict_disease(model, image, class_names):
         training=False
     )
 
+    if isinstance(predictions, (list, tuple)):
+
+        raise ValueError(
+            "Multiple classifier outputs are not supported."
+        )
+
     predictions = predictions.numpy()[0]
 
     if (
@@ -588,27 +602,33 @@ def predict_disease(model, image, class_names):
 
 
 # =========================================================
-# 11. FIND GRAD-CAM CONVOLUTIONAL LAYER
+# 11. FIND NESTED EFFICIENTNET BACKBONE
 # =========================================================
 
-def find_gradcam_layer(model):
+def find_efficientnet_backbone(classifier):
 
-    for layer in reversed(model.layers):
+    for index, layer in enumerate(classifier.layers):
 
-        try:
+        if isinstance(layer, tf.keras.Model):
 
-            output_shape = layer.output.shape
+            try:
+
+                output_shape = tuple(
+                    layer.output.shape
+                )
+
+            except (AttributeError, ValueError):
+
+                continue
 
             if len(output_shape) == 4:
 
-                return layer
-
-        except (AttributeError, ValueError):
-
-            continue
+                return layer, index
 
     raise ValueError(
-        "No convolutional feature layer found."
+        "Could not find a nested EfficientNet backbone "
+        "with a 4D spatial output. Check your classifier "
+        "architecture."
     )
 
 
@@ -619,63 +639,17 @@ def find_gradcam_layer(model):
 @st.cache_resource
 def load_gradcam_model():
 
-    classifier, _ = load_classifier()
+    classifier, class_names = load_classifier()
 
-    backbone = None
-    backbone_position = None
-
-    for index, layer in enumerate(classifier.layers):
-
-        if isinstance(layer, tf.keras.Model):
-
-            try:
-
-                find_gradcam_layer(layer)
-
-                backbone = layer
-                backbone_position = index
-
-                break
-
-            except ValueError:
-
-                continue
-
-    if backbone is not None:
-
-        target_layer = find_gradcam_layer(backbone)
-
-        feature_model = tf.keras.Model(
-            inputs=backbone.input,
-            outputs=[
-                target_layer.output,
-                backbone.output
-            ]
-        )
-
-        return {
-            "mode": "nested",
-            "classifier": classifier,
-            "feature_model": feature_model,
-            "backbone_position": backbone_position
-        }
-
-    target_layer = find_gradcam_layer(
+    backbone, backbone_position = find_efficientnet_backbone(
         classifier
     )
 
-    grad_model = tf.keras.Model(
-        inputs=classifier.inputs,
-        outputs=[
-            target_layer.output,
-            classifier.output
-        ]
-    )
-
     return {
-        "mode": "direct",
         "classifier": classifier,
-        "grad_model": grad_model
+        "class_names": class_names,
+        "backbone": backbone,
+        "backbone_position": backbone_position
     }
 
 
@@ -689,6 +663,12 @@ def generate_gradcam(image, class_index):
 
     classifier = gradcam_data["classifier"]
 
+    backbone = gradcam_data["backbone"]
+
+    backbone_position = gradcam_data[
+        "backbone_position"
+    ]
+
     input_tensor = preprocess_classifier(
         image,
         classifier
@@ -696,69 +676,54 @@ def generate_gradcam(image, class_index):
 
     with tf.GradientTape() as tape:
 
-        if gradcam_data["mode"] == "nested":
+        x = input_tensor
 
-            backbone_position = gradcam_data[
-                "backbone_position"
-            ]
+        conv_outputs = None
 
-            feature_model = gradcam_data[
-                "feature_model"
-            ]
+        # Run the top-level classifier layers in order.
+        # The nested EfficientNet output is the Grad-CAM
+        # feature map.
+        for index, layer in enumerate(classifier.layers):
 
-            x = input_tensor
+            if isinstance(
+                layer,
+                tf.keras.layers.InputLayer
+            ):
 
-            for layer in classifier.layers[:backbone_position]:
+                continue
 
-                if isinstance(
-                    layer,
-                    tf.keras.layers.InputLayer
-                ):
+            if index == backbone_position:
 
-                    continue
+                x = backbone(
+                    x,
+                    training=False
+                )
+
+                conv_outputs = x
+
+                tape.watch(conv_outputs)
+
+            else:
 
                 x = layer(
                     x,
                     training=False
                 )
 
-            conv_outputs, backbone_outputs = feature_model(
-                x,
-                training=False
+        predictions = x
+
+        if conv_outputs is None:
+
+            raise ValueError(
+                "EfficientNet feature maps were not generated."
             )
 
-            tape.watch(conv_outputs)
+        if len(conv_outputs.shape) != 4:
 
-            x = backbone_outputs
-
-            for layer in classifier.layers[
-                backbone_position + 1:
-            ]:
-
-                if isinstance(
-                    layer,
-                    tf.keras.layers.InputLayer
-                ):
-
-                    continue
-
-                x = layer(
-                    x,
-                    training=False
-                )
-
-            predictions = x
-
-        else:
-
-            grad_model = gradcam_data["grad_model"]
-
-            conv_outputs, predictions = grad_model(
-                input_tensor,
-                training=False
+            raise ValueError(
+                "Grad-CAM requires a 4D feature map. "
+                f"Received: {conv_outputs.shape}"
             )
-
-            tape.watch(conv_outputs)
 
         number_of_classes = int(
             predictions.shape[-1]
@@ -767,7 +732,7 @@ def generate_gradcam(image, class_index):
         if not 0 <= class_index < number_of_classes:
 
             raise ValueError(
-                "Invalid Grad-CAM class index."
+                f"Invalid Grad-CAM class index: {class_index}"
             )
 
         class_score = predictions[:, class_index]
@@ -781,7 +746,8 @@ def generate_gradcam(image, class_index):
 
         raise RuntimeError(
             "Grad-CAM gradients are None. "
-            "Check the selected convolutional layer."
+            "The backbone feature maps may not be connected "
+            "to the classifier output."
         )
 
     weights = tf.reduce_mean(
@@ -805,12 +771,6 @@ def generate_gradcam(image, class_index):
         cam,
         dtype=np.float32
     )
-
-    if cam.ndim != 2:
-
-        raise ValueError(
-            "Grad-CAM output is not a 2D heatmap."
-        )
 
     cam_min = np.min(cam)
     cam_max = np.max(cam)
@@ -843,8 +803,8 @@ def generate_gradcam(image, class_index):
 
     return np.clip(
         cam,
-        0,
-        1
+        0.0,
+        1.0
     )
 
 
@@ -1053,7 +1013,8 @@ def create_segmentation_overlay(image, disease_mask):
             (
                 SEGMENTATION_IMAGE_SIZE,
                 SEGMENTATION_IMAGE_SIZE
-            )
+            ),
+            Image.Resampling.BILINEAR
         )
     ).astype(np.uint8)
 
@@ -1330,8 +1291,8 @@ if uploaded_file is not None:
                 "Generating Grad-CAM..."
             ):
 
-                class_index = class_names.index(
-                    disease
+                class_index = int(
+                    np.argmax(probabilities)
                 )
 
                 cam = generate_gradcam(
