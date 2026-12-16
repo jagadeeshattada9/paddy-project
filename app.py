@@ -11,18 +11,29 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from PIL import Image
+from huggingface_hub import hf_hub_download
 
 
 # =========================================================
 # 1. APPLICATION CONFIGURATION
 # =========================================================
 
-BASE_DIR = Path(__file__).resolve().parent
-MODEL_DIR = BASE_DIR / "models"
+st.set_page_config(
+    page_title="Paddy Disease Detection",
+    page_icon="🌾",
+    layout="wide"
+)
 
-CLASSIFIER_PATH = MODEL_DIR / "classifier_best.keras"
-SEGMENTATION_PATH = MODEL_DIR / "segmentation_best.pth"
-CLASS_NAMES_PATH = MODEL_DIR / "class_names.json"
+REPO_ID = "jaggu11jj/paddy-disease-models"
+
+# This filename must match the TensorFlow model uploaded
+# to your Hugging Face repository.
+CLASSIFIER_FILENAME = "classifier_best.keras"
+
+# PyTorch Deep Residual U-Net checkpoint.
+SEGMENTATION_FILENAME = "segmentation_best.pth"
+
+CLASS_NAMES_FILENAME = "class_names.json"
 
 # Must match your classifier training preprocessing.
 CLASSIFIER_PREPROCESSING = "rescale_0_1"
@@ -36,37 +47,107 @@ DEVICE = torch.device(
     "cuda" if torch.cuda.is_available() else "cpu"
 )
 
-st.set_page_config(
-    page_title="Paddy Disease Detection",
-    page_icon="🌾",
-    layout="wide"
-)
-
 
 # =========================================================
-# 2. LOAD CLASS NAMES
+# 2. DOWNLOAD MODEL FILES FROM HUGGING FACE
 # =========================================================
 
-def load_class_names():
+@st.cache_resource(show_spinner="Downloading trained models...")
+def download_models():
 
-    if not CLASS_NAMES_PATH.exists():
-        raise FileNotFoundError(
-            f"Class names file not found: {CLASS_NAMES_PATH}"
+    try:
+
+        classifier_path = hf_hub_download(
+            repo_id=REPO_ID,
+            filename=CLASSIFIER_FILENAME,
+            repo_type="model"
         )
 
-    with open(CLASS_NAMES_PATH, "r", encoding="utf-8") as f:
-        class_names = json.load(f)
+        segmentation_path = hf_hub_download(
+            repo_id=REPO_ID,
+            filename=SEGMENTATION_FILENAME,
+            repo_type="model"
+        )
 
-    if not isinstance(class_names, list) or not class_names:
+        class_names_path = hf_hub_download(
+            repo_id=REPO_ID,
+            filename=CLASS_NAMES_FILENAME,
+            repo_type="model"
+        )
+
+        return (
+            classifier_path,
+            segmentation_path,
+            class_names_path
+        )
+
+    except Exception as error:
+
+        raise RuntimeError(
+            "Unable to download model files from Hugging Face. "
+            "Check repository visibility, filenames and access."
+        ) from error
+
+
+# =========================================================
+# 3. LOAD CLASS NAMES
+# =========================================================
+
+def load_class_names(class_names_path):
+
+    with open(
+        class_names_path,
+        "r",
+        encoding="utf-8"
+    ) as file:
+
+        class_names = json.load(file)
+
+    # Support a list of class names.
+    if isinstance(class_names, list):
+
+        names = class_names
+
+    # Support a class_to_idx dictionary.
+    elif isinstance(class_names, dict):
+
+        if all(
+            isinstance(value, int)
+            for value in class_names.values()
+        ):
+
+            names = [
+                name
+                for name, index in sorted(
+                    class_names.items(),
+                    key=lambda item: item[1]
+                )
+            ]
+
+        else:
+
+            raise ValueError(
+                "Unsupported class_names.json dictionary format."
+            )
+
+    else:
+
         raise ValueError(
-            "class_names.json must contain a non-empty list."
+            "class_names.json must contain a list "
+            "or a class-to-index dictionary."
         )
 
-    return class_names
+    if not names:
+
+        raise ValueError(
+            "No class names were found."
+        )
+
+    return names
 
 
 # =========================================================
-# 3. DEEP RESIDUAL U-NET ARCHITECTURE
+# 4. DEEP RESIDUAL U-NET ARCHITECTURE
 # =========================================================
 
 class ResidualBlock(nn.Module):
@@ -121,7 +202,9 @@ class ResidualBlock(nn.Module):
             self.bn1(self.conv1(x))
         )
 
-        out = self.bn2(self.conv2(out))
+        out = self.bn2(
+            self.conv2(out)
+        )
 
         out = out + identity
 
@@ -236,7 +319,7 @@ class DeepResidualUNet(nn.Module):
 
 
 # =========================================================
-# 4. PYTORCH CHECKPOINT UTILITIES
+# 5. PYTORCH CHECKPOINT UTILITIES
 # =========================================================
 
 def extract_state_dict(checkpoint):
@@ -266,9 +349,11 @@ def clean_state_dict(state_dict):
     for key, value in state_dict.items():
 
         while key.startswith("module."):
+
             key = key[len("module."):]
 
         while key.startswith("_orig_mod."):
+
             key = key[len("_orig_mod."):]
 
         cleaned[key] = value
@@ -278,80 +363,72 @@ def clean_state_dict(state_dict):
 
 def load_checkpoint(path):
 
-    if not path.exists():
-
-        raise FileNotFoundError(
-            f"Segmentation checkpoint not found: {path}"
-        )
-
-    try:
-
-        checkpoint = torch.load(
-            path,
-            map_location=DEVICE,
-            weights_only=True
-        )
-
-    except TypeError:
-
-        checkpoint = torch.load(
-            path,
-            map_location=DEVICE
-        )
+    checkpoint = torch.load(
+        path,
+        map_location=DEVICE,
+        weights_only=True
+    )
 
     state_dict = extract_state_dict(checkpoint)
 
     if not isinstance(state_dict, dict):
 
         raise ValueError(
-            "Invalid PyTorch checkpoint format."
+            "Invalid segmentation checkpoint format."
         )
 
     return clean_state_dict(state_dict)
 
 
 # =========================================================
-# 5. LOAD KERAS CLASSIFIER
+# 6. LOAD TENSORFLOW CLASSIFIER
 # =========================================================
 
 @st.cache_resource
 def load_classifier():
 
-    if not CLASSIFIER_PATH.exists():
+    classifier_path, _, class_names_path = download_models()
 
-        raise FileNotFoundError(
-            f"Classifier not found: {CLASSIFIER_PATH}"
-        )
-
-    class_names = load_class_names()
+    class_names = load_class_names(
+        class_names_path
+    )
 
     model = tf.keras.models.load_model(
-        CLASSIFIER_PATH,
+        classifier_path,
         compile=False
     )
+
+    if isinstance(model.output_shape, list):
+
+        raise ValueError(
+            "Multiple classifier outputs are not supported."
+        )
 
     if len(model.output_shape) != 2:
 
         raise ValueError(
-            "Expected classifier output shape (batch, classes)."
+            "Expected classifier output shape "
+            "(batch, number_of_classes)."
         )
 
     if model.output_shape[-1] != len(class_names):
 
         raise ValueError(
             "Classifier output count does not match "
-            "class_names.json."
+            "the class_names.json file."
         )
 
     return model, class_names
 
 
 # =========================================================
-# 6. LOAD PYTORCH DEEP RESIDUAL U-NET
+# 7. LOAD PYTORCH SEGMENTATION MODEL
 # =========================================================
 
 @st.cache_resource
 def load_segmentation_model():
+
+    _, segmentation_path, _ = download_models()
 
     model = DeepResidualUNet(
         in_channels=3,
@@ -359,7 +436,7 @@ def load_segmentation_model():
     )
 
     state_dict = load_checkpoint(
-        SEGMENTATION_PATH
+        segmentation_path
     )
 
     model.load_state_dict(
@@ -375,7 +452,7 @@ def load_segmentation_model():
 
 
 # =========================================================
-# 7. CLASSIFIER INPUT SIZE
+# 8. CLASSIFIER INPUT SIZE
 # =========================================================
 
 def get_classifier_image_size(model):
@@ -385,6 +462,7 @@ def get_classifier_image_size(model):
     if isinstance(input_shape, list):
 
         if len(input_shape) != 1:
+
             raise ValueError(
                 "Multiple classifier inputs are not supported."
             )
@@ -405,7 +483,7 @@ def get_classifier_image_size(model):
 
 
 # =========================================================
-# 8. CLASSIFIER PREPROCESSING
+# 9. CLASSIFIER PREPROCESSING
 # =========================================================
 
 def preprocess_classifier(image, model):
@@ -466,7 +544,7 @@ def preprocess_classifier(image, model):
 
 
 # =========================================================
-# 9. DISEASE CLASSIFICATION
+# 10. DISEASE CLASSIFICATION
 # =========================================================
 
 def predict_disease(model, image, class_names):
@@ -510,7 +588,7 @@ def predict_disease(model, image, class_names):
 
 
 # =========================================================
-# 10. FIND GRAD-CAM CONVOLUTIONAL LAYER
+# 11. FIND GRAD-CAM CONVOLUTIONAL LAYER
 # =========================================================
 
 def find_gradcam_layer(model):
@@ -530,21 +608,18 @@ def find_gradcam_layer(model):
             continue
 
     raise ValueError(
-        f"No convolutional feature layer found in {model.name}."
+        "No convolutional feature layer found."
     )
 
 
 # =========================================================
-# 11. LOAD GRAD-CAM MODEL
+# 12. LOAD GRAD-CAM MODEL
 # =========================================================
 
 @st.cache_resource
 def load_gradcam_model():
 
     classifier, _ = load_classifier()
-
-    # Search for a nested backbone containing
-    # convolutional feature layers.
 
     backbone = None
     backbone_position = None
@@ -560,94 +635,66 @@ def load_gradcam_model():
                 backbone = layer
                 backbone_position = index
 
+                break
+
             except ValueError:
 
                 continue
 
-    # -----------------------------------------------------
-    # NESTED BACKBONE
-    # -----------------------------------------------------
-
     if backbone is not None:
 
         target_layer = find_gradcam_layer(backbone)
-
-        # Both outputs originate from the same backbone.
-        # This avoids the disconnected graph error.
 
         feature_model = tf.keras.Model(
             inputs=backbone.input,
             outputs=[
                 target_layer.output,
                 backbone.output
-            ],
-            name="gradcam_feature_model"
+            ]
         )
 
         return {
             "mode": "nested",
             "classifier": classifier,
             "feature_model": feature_model,
-            "backbone_position": backbone_position,
-            "target_layer": target_layer.name
+            "backbone_position": backbone_position
         }
 
-    # -----------------------------------------------------
-    # DIRECT CLASSIFIER
-    # -----------------------------------------------------
-
-    target_layer = find_gradcam_layer(classifier)
+    target_layer = find_gradcam_layer(
+        classifier
+    )
 
     grad_model = tf.keras.Model(
         inputs=classifier.inputs,
         outputs=[
             target_layer.output,
             classifier.output
-        ],
-        name="direct_gradcam_model"
+        ]
     )
 
     return {
         "mode": "direct",
         "classifier": classifier,
-        "grad_model": grad_model,
-        "target_layer": target_layer.name
+        "grad_model": grad_model
     }
 
 
-
 # =========================================================
-# 12. GENERATE GRAD-CAM
+# 13. GENERATE GRAD-CAM
 # =========================================================
 
 def generate_gradcam(image, class_index):
 
-    # -----------------------------------------------------
-    # 1. LOAD GRAD-CAM MODEL
-    # -----------------------------------------------------
-
     gradcam_data = load_gradcam_model()
 
     classifier = gradcam_data["classifier"]
-
-    # -----------------------------------------------------
-    # 2. PREPROCESS INPUT IMAGE
-    # -----------------------------------------------------
 
     input_tensor = preprocess_classifier(
         image,
         classifier
     )
 
-    # -----------------------------------------------------
-    # 3. FORWARD PASS
-    # -----------------------------------------------------
-
     with tf.GradientTape() as tape:
-
-        # ================================================
-        # NESTED EFFICIENTNET BACKBONE
-        # ================================================
 
         if gradcam_data["mode"] == "nested":
 
@@ -661,14 +708,13 @@ def generate_gradcam(image, class_index):
 
             x = input_tensor
 
-            # Execute layers before EfficientNet.
-
             for layer in classifier.layers[:backbone_position]:
 
                 if isinstance(
                     layer,
                     tf.keras.layers.InputLayer
                 ):
+
                     continue
 
                 x = layer(
@@ -676,19 +722,12 @@ def generate_gradcam(image, class_index):
                     training=False
                 )
 
-            # Extract convolutional feature maps
-            # and backbone output.
-
             conv_outputs, backbone_outputs = feature_model(
                 x,
                 training=False
             )
 
-            # Explicitly watch feature maps.
-
             tape.watch(conv_outputs)
-
-            # Execute classification head.
 
             x = backbone_outputs
 
@@ -700,6 +739,7 @@ def generate_gradcam(image, class_index):
                     layer,
                     tf.keras.layers.InputLayer
                 ):
+
                     continue
 
                 x = layer(
@@ -708,10 +748,6 @@ def generate_gradcam(image, class_index):
                 )
 
             predictions = x
-
-        # ================================================
-        # DIRECT CLASSIFIER
-        # ================================================
 
         else:
 
@@ -722,44 +758,19 @@ def generate_gradcam(image, class_index):
                 training=False
             )
 
-            # Explicitly watch feature maps.
-
             tape.watch(conv_outputs)
-
-        # ================================================
-        # VALIDATE CLASS INDEX
-        # ================================================
-
-        if predictions.shape[-1] is None:
-
-            raise ValueError(
-                "Unable to determine classifier output classes."
-            )
 
         number_of_classes = int(
             predictions.shape[-1]
         )
 
-        if not isinstance(class_index, (int, np.integer)):
-
-            raise TypeError(
-                "class_index must be an integer."
-            )
-
-        if class_index < 0 or class_index >= number_of_classes:
+        if not 0 <= class_index < number_of_classes:
 
             raise ValueError(
-                f"Invalid class index: {class_index}. "
-                f"Expected 0 to {number_of_classes - 1}."
+                "Invalid Grad-CAM class index."
             )
 
-        # Select predicted class score.
-
         class_score = predictions[:, class_index]
-
-    # -----------------------------------------------------
-    # 4. CALCULATE GRADIENTS
-    # -----------------------------------------------------
 
     gradients = tape.gradient(
         class_score,
@@ -770,23 +781,14 @@ def generate_gradcam(image, class_index):
 
         raise RuntimeError(
             "Grad-CAM gradients are None. "
-            "Check the selected convolutional layer "
-            "and classifier architecture."
+            "Check the selected convolutional layer."
         )
-
-    # -----------------------------------------------------
-    # 5. GLOBAL AVERAGE POOLING
-    # -----------------------------------------------------
 
     weights = tf.reduce_mean(
         gradients,
         axis=(1, 2),
         keepdims=True
     )
-
-    # -----------------------------------------------------
-    # 6. WEIGHTED FEATURE MAPS
-    # -----------------------------------------------------
 
     cam_tensor = tf.reduce_sum(
         conv_outputs * weights,
@@ -797,120 +799,57 @@ def generate_gradcam(image, class_index):
         cam_tensor
     )
 
-    # Select first image in batch.
-
-    cam_tensor = cam_tensor[0]
-
-    # -----------------------------------------------------
-    # 7. CONVERT TENSOR TO NUMPY
-    # -----------------------------------------------------
-
-    cam = cam_tensor.numpy()
+    cam = cam_tensor[0].numpy()
 
     cam = np.asarray(
         cam,
         dtype=np.float32
     )
 
-    cam = np.squeeze(cam)
-
-    # -----------------------------------------------------
-    # 8. VALIDATE HEATMAP
-    # -----------------------------------------------------
-
     if cam.ndim != 2:
 
         raise ValueError(
-            f"Invalid Grad-CAM dimensions: {cam.shape}. "
-            "Expected a 2D heatmap."
+            "Grad-CAM output is not a 2D heatmap."
         )
 
-    if cam.size == 0:
-
-        raise ValueError(
-            "Grad-CAM heatmap is empty."
-        )
-
-    if not np.all(np.isfinite(cam)):
-
-        raise ValueError(
-            "Grad-CAM contains NaN or infinite values."
-        )
-
-    # -----------------------------------------------------
-    # 9. NORMALIZE HEATMAP
-    # -----------------------------------------------------
-
-    cam_min = float(np.min(cam))
-
-    cam_max = float(np.max(cam))
-
-    cam = cam - cam_min
+    cam_min = np.min(cam)
+    cam_max = np.max(cam)
 
     if cam_max > cam_min:
 
-        cam = cam / (cam_max - cam_min)
+        cam = (
+            cam - cam_min
+        ) / (
+            cam_max - cam_min
+        )
 
     else:
-
-        # Avoid division by zero.
 
         cam = np.zeros_like(
             cam,
             dtype=np.float32
         )
 
-    # Ensure supported OpenCV data type.
-
-    cam = np.ascontiguousarray(
-        cam,
-        dtype=np.float32
-    )
-
-    # -----------------------------------------------------
-    # 10. VALIDATE ORIGINAL IMAGE SIZE
-    # -----------------------------------------------------
-
     original_width, original_height = image.size
-
-    if original_width <= 0 or original_height <= 0:
-
-        raise ValueError(
-            "Invalid original image dimensions."
-        )
-
-    # -----------------------------------------------------
-    # 11. RESIZE HEATMAP
-    # -----------------------------------------------------
 
     cam = cv2.resize(
         cam,
         (
-            int(original_width),
-            int(original_height)
+            original_width,
+            original_height
         ),
         interpolation=cv2.INTER_LINEAR
     )
 
-    # -----------------------------------------------------
-    # 12. FINAL HEATMAP
-    # -----------------------------------------------------
-
-    cam = np.asarray(
+    return np.clip(
         cam,
-        dtype=np.float32
+        0,
+        1
     )
 
-    cam = np.clip(
-        cam,
-        0.0,
-        1.0
-    )
-
-    return cam
 
 # =========================================================
-# 13. GRAD-CAM OVERLAY
+# 14. GRAD-CAM OVERLAY
 # =========================================================
 
 def create_gradcam_overlay(image, cam):
@@ -933,7 +872,7 @@ def create_gradcam_overlay(image, cam):
         cv2.COLOR_BGR2RGB
     )
 
-    overlay = cv2.addWeighted(
+    return cv2.addWeighted(
         original,
         0.55,
         heatmap,
@@ -941,11 +880,9 @@ def create_gradcam_overlay(image, cam):
         0
     )
 
-    return overlay
-
 
 # =========================================================
-# 14. SEGMENTATION PREPROCESSING
+# 15. SEGMENTATION PREPROCESSING
 # =========================================================
 
 def preprocess_segmentation(image):
@@ -975,7 +912,7 @@ def preprocess_segmentation(image):
 
 
 # =========================================================
-# 15. DISEASE SEGMENTATION
+# 16. DISEASE SEGMENTATION
 # =========================================================
 
 def predict_disease_mask(model, image):
@@ -988,7 +925,9 @@ def predict_disease_mask(model, image):
 
         logits = model(input_tensor)
 
-        probabilities = torch.sigmoid(logits)
+        probabilities = torch.sigmoid(
+            logits
+        )
 
         mask = (
             probabilities[0, 0].cpu().numpy()
@@ -999,7 +938,7 @@ def predict_disease_mask(model, image):
 
 
 # =========================================================
-# 16. APPROXIMATE LEAF MASK
+# 17. APPROXIMATE LEAF MASK
 # =========================================================
 
 def create_approximate_leaf_mask(image):
@@ -1067,7 +1006,7 @@ def create_approximate_leaf_mask(image):
 
 
 # =========================================================
-# 17. DISEASE SEVERITY
+# 18. DISEASE SEVERITY
 # =========================================================
 
 def calculate_severity(disease_mask, leaf_mask):
@@ -1104,7 +1043,7 @@ def calculate_severity(disease_mask, leaf_mask):
 
 
 # =========================================================
-# 18. SEGMENTATION OVERLAY
+# 19. SEGMENTATION OVERLAY
 # =========================================================
 
 def create_segmentation_overlay(image, disease_mask):
@@ -1126,15 +1065,13 @@ def create_segmentation_overlay(image, disease_mask):
         255, 0, 0
     ]
 
-    result = cv2.addWeighted(
+    return cv2.addWeighted(
         original,
         0.65,
         overlay,
         0.35,
         0
     )
-
-    return result
 
 
 def create_mask_image(mask):
@@ -1145,7 +1082,7 @@ def create_mask_image(mask):
 
 
 # =========================================================
-# 19. DISEASE-SPECIFIC RECOMMENDED ACTIONS
+# 20. DISEASE-SPECIFIC RECOMMENDED ACTIONS
 # =========================================================
 
 DISEASE_ACTIONS = {
@@ -1234,7 +1171,7 @@ DISEASE_ACTIONS = {
 
 
 # =========================================================
-# 20. STREAMLIT USER INTERFACE
+# 21. STREAMLIT USER INTERFACE
 # =========================================================
 
 st.title(
@@ -1279,7 +1216,7 @@ uploaded_file = st.file_uploader(
 
 
 # =========================================================
-# 21. RUN PREDICTION
+# 22. RUN PREDICTION
 # =========================================================
 
 if uploaded_file is not None:
@@ -1570,7 +1507,7 @@ if uploaded_file is not None:
 
 
 # =========================================================
-# 22. FOOTER
+# 23. FOOTER
 # =========================================================
 
 st.divider()
