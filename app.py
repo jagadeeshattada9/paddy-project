@@ -1,5 +1,6 @@
 
 import json
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -29,11 +30,10 @@ CLASSIFIER_FILENAME = "classifier_best.keras"
 SEGMENTATION_FILENAME = "segmentation_best.pth"
 CLASS_NAMES_FILENAME = "class_names.json"
 
-# MUST match classifier training preprocessing.
+# Must match your classifier training preprocessing.
 CLASSIFIER_PREPROCESSING = "rescale_0_1"
 
 CLASSIFIER_DEFAULT_SIZE = 224
-
 SEGMENTATION_IMAGE_SIZE = 512
 SEGMENTATION_THRESHOLD = 0.5
 
@@ -79,7 +79,7 @@ def download_models():
 
         raise RuntimeError(
             "Unable to download model files from Hugging Face. "
-            "Check repository visibility and filenames."
+            "Check repository visibility, filenames and permissions."
         ) from error
 
 
@@ -130,11 +130,9 @@ def load_class_names(class_names_path):
         )
 
     if not names:
-
         raise ValueError("No class names found.")
 
     if len(names) != len(set(names)):
-
         raise ValueError("Duplicate class names found.")
 
     return names
@@ -560,9 +558,18 @@ def predict_disease(model, image, class_names):
         training=False
     )
 
-    predictions = predictions.numpy()[0]
+    predictions = np.asarray(
+        predictions.numpy()[0],
+        dtype=np.float32
+    )
 
-    # Convert logits to probabilities if needed.
+    if not np.all(np.isfinite(predictions)):
+
+        raise ValueError(
+            "Classifier returned invalid predictions."
+        )
+
+    # If outputs are logits, convert them to probabilities.
     if (
         np.any(predictions < 0)
         or not np.isclose(
@@ -595,6 +602,8 @@ def predict_disease(model, image, class_names):
 
 def find_efficientnet_backbone(classifier):
 
+    candidates = []
+
     for index, layer in enumerate(classifier.layers):
 
         if isinstance(layer, tf.keras.Model):
@@ -605,22 +614,28 @@ def find_efficientnet_backbone(classifier):
                     layer.output.shape
                 )
 
-            except (AttributeError, ValueError):
+                if len(output_shape) == 4:
+
+                    candidates.append(
+                        (index, layer)
+                    )
+
+            except Exception:
 
                 continue
 
-            if len(output_shape) == 4:
+    if not candidates:
 
-                return layer, index
+        raise ValueError(
+            "No nested 4D feature extractor was found. "
+            "Your classifier may be a flattened Functional model."
+        )
 
-    raise ValueError(
-        "Nested EfficientNet backbone with a 4D output "
-        "was not found. Inspect classifier.summary()."
-    )
+    return candidates[-1]
 
 
 # =========================================================
-# 12. LOAD GRAD-CAM MODEL
+# 12. BUILD GRAPH-CONNECTED GRAD-CAM MODEL
 # =========================================================
 
 @st.cache_resource
@@ -628,20 +643,43 @@ def load_gradcam_model():
 
     classifier, class_names = load_classifier()
 
-    backbone, backbone_position = find_efficientnet_backbone(
+    backbone_position, backbone = find_efficientnet_backbone(
         classifier
     )
+
+    try:
+
+        # Use the original classifier inputs.
+        # Do not use backbone.input here.
+
+        grad_model = tf.keras.Model(
+            inputs=classifier.inputs,
+            outputs=[
+                backbone.output,
+                classifier.output
+            ],
+            name="paddy_gradcam_model"
+        )
+
+    except Exception as error:
+
+        raise RuntimeError(
+            "Unable to connect the backbone feature maps "
+            "to the original classifier graph. "
+            "Your saved model architecture must be inspected."
+        ) from error
 
     return {
         "classifier": classifier,
         "class_names": class_names,
         "backbone": backbone,
-        "backbone_position": backbone_position
+        "backbone_position": backbone_position,
+        "grad_model": grad_model
     }
 
 
 # =========================================================
-# 13. NORMALIZE GRAD-CAM HEATMAP
+# 13. NORMALIZE GRAD-CAM
 # =========================================================
 
 def normalize_gradcam(cam):
@@ -661,20 +699,13 @@ def normalize_gradcam(cam):
     if cam.size == 0:
 
         raise ValueError(
-            "Grad-CAM produced an empty heatmap."
+            "Grad-CAM heatmap is empty."
         )
 
-    # Percentile normalization improves contrast
-    # while reducing the influence of extreme values.
-    low = np.percentile(cam, 1)
-    high = np.percentile(cam, 99)
+    low = float(np.min(cam))
+    high = float(np.max(cam))
 
-    if high - low < 1e-8:
-
-        low = np.min(cam)
-        high = np.max(cam)
-
-    if high - low < 1e-8:
+    if high - low < 1e-12:
 
         return np.zeros_like(
             cam,
@@ -683,91 +714,52 @@ def normalize_gradcam(cam):
 
     cam = (cam - low) / (high - low)
 
-    cam = np.clip(
+    return np.clip(
         cam,
         0.0,
         1.0
-    )
-
-    return cam.astype(np.float32)
+    ).astype(np.float32)
 
 
 # =========================================================
-# 14. GENERATE IMPROVED GRAD-CAM
+# 14. GENERATE GRAD-CAM
 # =========================================================
 
 def generate_gradcam(image, class_index):
 
     gradcam_data = load_gradcam_model()
 
+    grad_model = gradcam_data["grad_model"]
+
     classifier = gradcam_data["classifier"]
-
-    backbone = gradcam_data["backbone"]
-
-    backbone_position = gradcam_data[
-        "backbone_position"
-    ]
 
     input_tensor = preprocess_classifier(
         image,
         classifier
     )
 
-    # -----------------------------------------------------
+    # ---------------------------------------------
     # FORWARD PASS
-    # -----------------------------------------------------
+    # ---------------------------------------------
 
     with tf.GradientTape() as tape:
 
-        x = input_tensor
+        feature_maps, predictions = grad_model(
+            input_tensor,
+            training=False
+        )
 
-        conv_outputs = None
-
-        for index, layer in enumerate(classifier.layers):
-
-            if isinstance(
-                layer,
-                tf.keras.layers.InputLayer
-            ):
-
-                continue
-
-            if index == backbone_position:
-
-                x = backbone(
-                    x,
-                    training=False
-                )
-
-                conv_outputs = x
-
-                tape.watch(conv_outputs)
-
-            else:
-
-                x = layer(
-                    x,
-                    training=False
-                )
-
-        predictions = x
-
-        if conv_outputs is None:
+        if len(feature_maps.shape) != 4:
 
             raise ValueError(
-                "EfficientNet feature maps were not generated."
+                "Grad-CAM feature maps must be 4D. "
+                f"Received {feature_maps.shape}"
             )
 
-        if len(conv_outputs.shape) != 4:
+        if len(predictions.shape) != 2:
 
             raise ValueError(
-                "Expected 4D feature maps for Grad-CAM."
-            )
-
-        if predictions.shape[-1] is None:
-
-            raise ValueError(
-                "Classifier output class dimension is unknown."
+                "Classifier predictions must be 2D."
             )
 
         number_of_classes = int(
@@ -782,38 +774,60 @@ def generate_gradcam(image, class_index):
 
         class_score = predictions[:, class_index]
 
-    # -----------------------------------------------------
+    # ---------------------------------------------
     # GRADIENT CALCULATION
-    # -----------------------------------------------------
+    # ---------------------------------------------
 
     gradients = tape.gradient(
         class_score,
-        conv_outputs
+        feature_maps
     )
 
     if gradients is None:
 
         raise RuntimeError(
-            "Gradients are None. The selected feature maps "
-            "are not connected to the classifier output."
+            "Gradients are None. The feature maps are "
+            "disconnected from the classifier output."
         )
 
-    # -----------------------------------------------------
-    # STANDARD GRAD-CAM
-    # -----------------------------------------------------
-
-    positive_gradients = tf.nn.relu(
-        gradients
+    gradients = tf.cast(
+        gradients,
+        tf.float32
     )
 
+    feature_maps = tf.cast(
+        feature_maps,
+        tf.float32
+    )
+
+    gradient_values = gradients.numpy()
+
+    gradient_max = float(
+        np.max(np.abs(gradient_values))
+    )
+
+    if (
+        not np.all(np.isfinite(gradient_values))
+        or gradient_max < 1e-12
+    ):
+
+        raise RuntimeError(
+            "Gradients are zero or invalid. Check model "
+            "architecture, preprocessing and deployed versions."
+        )
+
+    # ---------------------------------------------
+    # STANDARD GRAD-CAM
+    # ---------------------------------------------
+
     weights = tf.reduce_mean(
-        positive_gradients,
+        gradients,
         axis=(1, 2),
         keepdims=True
     )
 
     cam_tensor = tf.reduce_sum(
-        conv_outputs * weights,
+        feature_maps * weights,
         axis=-1
     )
 
@@ -823,18 +837,17 @@ def generate_gradcam(image, class_index):
 
     cam = cam_tensor[0].numpy()
 
-    # -----------------------------------------------------
-    # FALLBACK: ABSOLUTE GRADIENT WEIGHTS
-    # -----------------------------------------------------
+    # ---------------------------------------------
+    # FALLBACK FOR NEAR-ZERO STANDARD CAM
+    # ---------------------------------------------
 
-    # If positive gradients produce an almost-zero map,
-    # use the magnitude of gradients instead.
-    # This remains gradient-based and class-specific,
-    # but is not standard positive-only Grad-CAM.
+    # This uses absolute gradient weights.
+    # It is a gradient-magnitude fallback, not
+    # mathematically standard positive-only Grad-CAM.
 
     if (
         not np.all(np.isfinite(cam))
-        or float(np.max(cam)) < 1e-8
+        or float(np.max(cam)) < 1e-12
     ):
 
         absolute_weights = tf.reduce_mean(
@@ -844,7 +857,7 @@ def generate_gradcam(image, class_index):
         )
 
         fallback_cam = tf.reduce_sum(
-            conv_outputs * absolute_weights,
+            tf.abs(feature_maps) * absolute_weights,
             axis=-1
         )
 
@@ -854,30 +867,29 @@ def generate_gradcam(image, class_index):
 
         cam = fallback_cam[0].numpy()
 
-    # -----------------------------------------------------
-    # CHECK RESULT
-    # -----------------------------------------------------
+    # ---------------------------------------------
+    # VALIDATE
+    # ---------------------------------------------
 
     if (
         not np.all(np.isfinite(cam))
-        or float(np.max(cam)) < 1e-8
+        or float(np.max(cam)) < 1e-12
     ):
 
         raise RuntimeError(
-            "Grad-CAM is almost zero even after the "
-            "gradient-magnitude fallback. Check the "
-            "classifier architecture and training."
+            "Grad-CAM is almost zero. The selected feature "
+            "maps are not producing a usable activation map."
         )
 
-    # -----------------------------------------------------
+    # ---------------------------------------------
     # NORMALIZE
-    # -----------------------------------------------------
+    # ---------------------------------------------
 
     cam = normalize_gradcam(cam)
 
-    # -----------------------------------------------------
-    # RESIZE TO ORIGINAL IMAGE
-    # -----------------------------------------------------
+    # ---------------------------------------------
+    # RESIZE
+    # ---------------------------------------------
 
     original_width, original_height = image.size
 
@@ -905,9 +917,10 @@ def create_gradcam_overlay(image, cam):
         image.convert("RGB")
     ).astype(np.uint8)
 
-    cam = np.asarray(
-        cam,
-        dtype=np.float32
+    cam = cv2.resize(
+        np.asarray(cam, dtype=np.float32),
+        (original.shape[1], original.shape[0]),
+        interpolation=cv2.INTER_LINEAR
     )
 
     cam = np.clip(
@@ -938,7 +951,7 @@ def create_gradcam_overlay(image, cam):
         0
     )
 
-    return overlay
+    return overlay, heatmap
 
 
 # =========================================================
@@ -1227,7 +1240,6 @@ DISEASE_ACTIONS = {
         "Check for dead hearts or white heads.",
         "Seek local agricultural guidance."
     ]
-
 }
 
 
@@ -1404,12 +1416,14 @@ if uploaded_file is not None:
                     class_index
                 )
 
-                gradcam_image = create_gradcam_overlay(
-                    image,
-                    cam
+                gradcam_overlay, gradcam_heatmap = (
+                    create_gradcam_overlay(
+                        image,
+                        cam
+                    )
                 )
 
-            col1, col2 = st.columns(2)
+            col1, col2, col3 = st.columns(3)
 
             with col1:
 
@@ -1422,8 +1436,16 @@ if uploaded_file is not None:
             with col2:
 
                 st.image(
-                    gradcam_image,
-                    caption="Grad-CAM heatmap overlay",
+                    gradcam_heatmap,
+                    caption="Grad-CAM heatmap",
+                    use_container_width=True
+                )
+
+            with col3:
+
+                st.image(
+                    gradcam_overlay,
+                    caption="Grad-CAM overlay",
                     use_container_width=True
                 )
 
